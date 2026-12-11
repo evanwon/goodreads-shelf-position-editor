@@ -77,10 +77,21 @@ jobs:
             # Release age can only be checked in npm and pnpm lockfiles; a change to anything else waits for a person.
             jq -e '.files | length > 0 and all(.[]; .path | test("(^|/)(package[.]json|package-lock[.]json|pnpm-lock[.]yaml)$"))' \
               <<<"$pr" >/dev/null || { echo "wait it changes files other than package.json and its lockfile"; return; }
-            # Without a lockfile, installs take whatever version is newest, so nothing pins what was checked.
-            jq -e '[.files[].path] as $f | all($f[] | select(endswith("package.json")); sub("package[.]json$"; "") as $d
-              | ($f | index([$d + "package-lock.json"]) != null or index([$d + "pnpm-lock.yaml"]) != null))' \
-              <<<"$pr" >/dev/null || { echo "wait it changes a package.json without its lockfile"; return; }
+            # Without a lockfile, installs take whatever version is newest, so nothing pins what was checked. An npm
+            # workspace member has no lockfile of its own: the workspace root's pins it, and lists the member's folder.
+            for f in $(jq -r '.files[].path | select(test("(^|/)package[.]json$"))' <<<"$pr"); do
+              d=${f%package.json}; a=${d%/}; covered=""
+              jq -e --arg d "$d" 'any(.files[]; .path == $d + "package-lock.json" or .path == $d + "pnpm-lock.yaml")' \
+                <<<"$pr" >/dev/null && covered=1
+              while [ -z "$covered" ] && [ -n "$a" ]; do   # each folder above the package.json's, up to the root
+                case $a in */*) a=${a%/*} ;; *) a="" ;; esac
+                l=${a:+$a/}package-lock.json
+                jq -e --arg l "$l" 'any(.files[]; .path == $l)' <<<"$pr" >/dev/null || continue
+                lockfile "$l" "$sha" | jq -e --arg m "${d#"${a:+$a/}"}" '.packages[$m | rtrimstr("/")] != null' \
+                  >/dev/null && covered=1
+              done
+              [ -n "$covered" ] || { echo "wait it changes $f without its lockfile"; return; }
+            done
             for f in $(jq -r '.files[].path' <<<"$pr"); do
               # A path whose changes deploy only on a person's push (a push-triggered deploy filtered by path) waits for
               # one: this job's merge starts no workflow, so the fix would merge, close its alert, and never deploy.
