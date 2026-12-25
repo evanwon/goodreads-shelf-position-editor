@@ -1,7 +1,8 @@
 # Merges a Dependabot PR once it's safe to take without a person looking: every check on it passed, no package changes
-# major version, and every npm package version it adds has been public for 7 days. Hijacked releases are usually caught
-# and pulled within hours, and this machine's npm already refuses versions younger than 7 days. Anything else waits
-# for a person, and the weekly security report in evanwon/gh-repos-evanwon keeps listing it.
+# major version, and every npm package version it adds has been public for 7 days and comes from that package's own
+# address on the npm registry. Hijacked releases are usually caught and pulled within hours, and this machine's npm
+# already refuses versions younger than 7 days. Anything else waits for a person, and the weekly security report in
+# evanwon/gh-repos-evanwon keeps listing it.
 # This job never installs or runs the PR's code, so its write token never meets it. A merge made with this token
 # doesn't start other workflows (a deploy on push, say): list the paths whose changes deploy only that way in
 # .github/automerge-hold, one regex a line, and PRs touching them wait for a person's merge, which does deploy.
@@ -107,25 +108,31 @@ jobs:
             for f in $(jq -r '.files[].path | select(endswith("package-lock.json") or endswith("pnpm-lock.yaml"))' <<<"$pr"); do
               lockfile "$f" "$sha" > "$tmp/head" || { echo "wait couldn't read $f"; return; }
               lockfile "$f" "$base" > "$tmp/base" || : > "$tmp/base"   # a lockfile the PR creates
-              # Each package version the PR changes or adds: name, a version it had before ("-" if none; one with the
-              # same major if there is one), new version, and where it comes from.
+              # Each package the PR adds, or changes the version or address of: name, a version it had before ("-" if
+              # none; one with the same major if there is one), new version, and address. An address can change alone: a
+              # package that comes straight from git often keeps its version from one commit to the next.
               if [[ $f == *.json ]]; then
                 jq -e '.packages' "$tmp/head" >/dev/null || { echo "wait $f isn't a v2 or v3 lockfile"; return; }
                 [ -s "$tmp/base" ] || echo '{}' > "$tmp/base"
-                jq -r --slurpfile b "$tmp/base" '($b[0].packages // {}) as $bp | .packages | to_entries[]
-                  | select(.key != "" and (.value.link | not) and (.value.inBundle | not) and .value.version != null
-                    and $bp[.key].version != .value.version)
+                # A package that comes inside another one (inBundle) has no address, and is as old as that one.
+                jq -r --slurpfile b "$tmp/base" 'def source: [.name, .version, .resolved, .integrity, .link];
+                  ($b[0].packages // {}) as $bp | .packages | to_entries[]
+                  | select(.key != "" and (.value.inBundle and .value.resolved == null | not)
+                    and ($bp[.key] | source) != (.value | source))
                   | [.value.name // (.key | sub(".*node_modules/"; "")), $bp[.key].version // "-",
-                     .value.version, .value.resolved // ""] | @tsv' "$tmp/head" | sort -u > "$tmp/changes" ||
+                     .value.version // "?", .value.resolved // "-"] | @tsv' "$tmp/head" | sort -u > "$tmp/changes" ||
                   { echo "wait couldn't compare $f with $base"; return; }
               else
                 grep -q "^lockfileVersion: '9" "$tmp/head" || { echo "wait $f isn't a v9 pnpm lockfile"; return; }
-                pnpm_packages() {   # "name<TAB>version<TAB>source" for each entry under packages:
+                # "name<TAB>version<TAB>address" for each entry under packages:. An entry with a hash and no address of
+                # its own comes from the registry; for any other, the whole line stands for the address.
+                pnpm_packages() {
                   awk -v q="'" '/^packages:/ { p = 1; next } /^[^ ]/ { p = 0 }
                     p && /^  [^ ]/ { k = $0; sub(/^  /, "", k); sub(/:$/, "", k); gsub(q, "", k); next }
                     p && k != "" && /^    resolution:/ {
-                      i = match(substr(k, 2), /@/); print substr(k, 1, i) "\t" substr(k, i + 2) "\t" \
-                        (/integrity:/ && !/tarball:/ ? "https://registry.npmjs.org/" : "elsewhere"); k = "" }' "$1"
+                      i = match(substr(k, 2), /@/); n = substr(k, 1, i); v = substr(k, i + 2); file = n; sub(".*/", "", file)
+                      print n "\t" v "\t" (/integrity:/ && !/tarball:/ ? \
+                        "https://registry.npmjs.org/" n "/-/" file "-" v ".tgz" : $0); k = "" }' "$1"
                 }
                 # pnpm's lockfile doesn't name the registry, so an .npmrc pointing anywhere but npmjs means the age
                 # looked up there could be another package's.
@@ -142,14 +149,14 @@ jobs:
                 # span more than one major waits ("MAJOR"): a dependent could have moved between them.
                 awk -F'\t' 'function major(v) { return v ~ /^0[.]/ ? substr(v, 1, index(substr(v, 3), ".") + 1) : \
                     substr(v, 1, index(v ".", ".") - 1) }
-                  NR == FNR { b[$1 "\t" $2] = 1; vs[$1] = vs[$1] " " $2; old[$1] = $2; next }
+                  NR == FNR { b[$1 "\t" $2] = $3; vs[$1] = vs[$1] " " $2; old[$1] = $2; next }
                   { h[$1 "\t" $2] = $3; vs[$1] = vs[$1] " " $2 }
                   END {
                     for (k in h) if (!(k in b)) { split(k, a, "\t"); changed[a[1]] = 1 }
                     for (k in b) if (!(k in h)) { split(k, a, "\t"); changed[a[1]] = 1 }
                     for (n in changed) { m = ""; c = split(vs[n], v, " ")
                       for (i = 1; i <= c; i++) if (m == "") m = major(v[i]); else if (major(v[i]) != m) { print n "\tMAJOR\t-\t"; break } }
-                    for (k in h) if (!(k in b)) { split(k, a, "\t"); print a[1] "\t" (a[1] in old ? old[a[1]] : "-") "\t" a[2] "\t" h[k] }
+                    for (k in h) if (!(k in b) || b[k] != h[k]) { split(k, a, "\t"); print a[1] "\t" (a[1] in old ? old[a[1]] : "-") "\t" a[2] "\t" h[k] }
                   }' "$tmp/base.tsv" "$tmp/head.tsv" |
                   sort -u > "$tmp/changes" || { echo "wait couldn't compare $f with $base"; return; }
               fi
@@ -158,8 +165,9 @@ jobs:
               while IFS=$'\t' read -r name old new resolved; do
                 [ "$old" != MAJOR ] || { echo "wait $name's versions span more than one major"; return; }
                 [[ $new != *-* ]] || { echo "wait $name@$new is a prerelease"; return; }
-                [[ $resolved == https://registry.npmjs.org/* ]] ||
-                  { echo "wait $name@$new doesn't come from the npm registry"; return; }
+                # The age below is looked up by name and version, so the address has to be the one of that name and version.
+                [ "$resolved" = "https://registry.npmjs.org/$name/-/${name##*/}-$new.tgz" ] ||
+                  { echo "wait $name@$new doesn't come from its own address on the npm registry"; return; }
                 [ "$old" = - ] || [ "$(major "$old")" = "$(major "$new")" ] ||
                   { echo "wait $name changes major version, $old to $new"; return; }
                 t=$(curl -fsS --compressed "https://registry.npmjs.org/${name/\//%2F}" |
