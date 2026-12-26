@@ -2,7 +2,7 @@
 
 Firefox WebExtension that shows and edits your To Read shelf position on Goodreads book detail pages (`/book/show/*`) and shelf search results (`/review/list/*`). Chrome support is planned soon — keep cross-browser compatibility in mind when making changes (use MV3, avoid Firefox-only APIs without Chrome equivalents).
 
-Auto-memory is off here; continuity lives on the GitHub issues, and the session-start brief (`.claude/hooks/session-brief.sh`) prints the recent ones.
+Auto-memory is off here; continuity lives on the GitHub issues.
 
 ## Project Structure
 
